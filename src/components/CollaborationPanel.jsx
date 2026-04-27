@@ -18,8 +18,11 @@ export default function CollaborationPanel() {
   const startCollaboration = async () => {
     setIsLoading(true);
     try {
+      const projectStore = useProjectStore.getState();
+      const projectId = projectStore.currentProject?.projectId || 1;
       const fileId = currentFile?.id || 1;
       const response = await collabAPI.createSession({
+        projectId,
         fileId,
         ownerId: user.id,
       });
@@ -51,6 +54,20 @@ export default function CollaborationPanel() {
           }
           return [...prev, { id: cursorData.userId, name: cursorData.userName, color: cursorData.color }];
         });
+      },
+      (message) => {
+        console.log('Participant update:', message);
+        if (message.type === 'SESSION_ENDED') {
+          toast.error('Session has ended');
+          collabWebSocket.disconnect();
+          setSession(null);
+          setCollaborators([]);
+          setIsConnected(false);
+        } else if (message.type === 'PARTICIPANT_JOINED') {
+          setCollaborators(prev => [...prev, { id: message.userId, name: `User ${message.userId}`, color: message.color }]);
+        } else if (message.type === 'PARTICIPANT_LEFT') {
+          setCollaborators(prev => prev.filter(c => c.id !== message.userId));
+        }
       }
     );
   }, []);
@@ -63,7 +80,12 @@ export default function CollaborationPanel() {
 
   const endCollaboration = async () => {
     try {
+      // Use WebSocket to end session and notify all participants
+      collabWebSocket.endSession();
+      
+      // Also call REST API to close the session on backend
       await collabAPI.closeSession(session.sessionId);
+      
       collabWebSocket.disconnect();
       setSession(null);
       setCollaborators([]);

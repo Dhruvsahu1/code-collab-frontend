@@ -3,13 +3,32 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import CodeEditor from '@monaco-editor/react';
 import toast from 'react-hot-toast';
-import { useProjectStore, useEditorStore, useExecutionStore } from '../store';
-import { projectAPI, fileAPI, executionAPI } from '../services/api';
+import { useProjectStore, useEditorStore, useExecutionStore, useAuthStore, useVersionStore } from '../store';
+import { projectAPI, fileAPI, executionAPI, collabAPI, versionAPI } from '../services/api';
 import FileExplorer from '../components/FileExplorer';
 import OutputPanel from '../components/OutputPanel';
 import CollaborationPanel from '../components/CollaborationPanel';
 import CommentsPanel from '../components/CommentsPanel';
 import ChatPanel from '../components/chat/ChatPanel';
+import VersionHistory from '../components/VersionHistory';
+import DiffViewer from '../components/DiffViewer';
+import collabWebSocket from '../services/collabWebSocket';
+
+function useDebounce(value, delay) {
+  const [debouncedValue, setDebouncedValue] = useState(value);
+
+  useEffect(() => {
+    const handler = setTimeout(() => {
+      setDebouncedValue(value);
+    }, delay);
+
+    return () => {
+      clearTimeout(handler);
+    };
+  }, [value, delay]);
+
+  return debouncedValue;
+}
 
 function ResizeHandle({ direction = 'horizontal', onResize }) {
   const startPos = useRef(0);
@@ -62,30 +81,64 @@ function ResizablePanel({ children, defaultWidth = 250, minWidth = 150, maxWidth
   );
 }
 
-export default function EditorPage() {
-  const { projectId } = useParams();
+export default function EditorPage({ collabMode = false }) {
+  const { projectId, sessionId } = useParams();
   const navigate = useNavigate();
-  const [showFiles, setShowFiles] = useState(true);
-  const [showOutput, setShowOutput] = useState(true);
-  const [showCollab, setShowCollab] = useState(false);
+  const collabSessionId = collabMode ? sessionId : null;
+  const [showFiles, setShowFiles] = useState(!collabMode);
+  const [showOutput, setShowOutput] = useState(!collabMode);
+  const [showCollab, setShowCollab] = useState(collabMode || true);
   const [showComments, setShowComments] = useState(false);
   const [showChat, setShowChat] = useState(false);
+  const [showVersionHistory, setShowVersionHistory] = useState(false);
+  const [showDiffViewer, setShowDiffViewer] = useState(false);
+  const [diffSnapshots, setDiffSnapshots] = useState([null, null]);
   
   // Panel widths for resizing
   const [filePanelWidth, setFilePanelWidth] = useState(220);
   const [outputPanelWidth, setOutputPanelWidth] = useState(280);
   const [chatPanelWidth, setChatPanelWidth] = useState(280);
   const [commentPanelWidth, setCommentPanelWidth] = useState(280);
+  const [versionPanelWidth, setVersionPanelWidth] = useState(300);
+  
+  // CRITICAL: Prevent infinite loops - track if update is from remote
+  const [isRemoteUpdate, setIsRemoteUpdate] = useState(false);
+  const currentUserId = useAuthStore((state) => state.user)?.id;
   
   const { currentProject, setCurrentProject, setCurrentFile } = useProjectStore();
   const { code, setCode, language, setLanguage, isDirty, markClean, setCursorPosition } = useEditorStore();
   const { setOutput, setRunning, setCurrentJob } = useExecutionStore();
 
+  const debouncedCode = useDebounce(code, 1500);
+  const saveTimeoutRef = useRef(null);
+
+  const saveContent = useCallback(async (contentToSave) => {
+    const currentFile = useProjectStore.getState().currentFile;
+    if (!currentFile || !isDirty) return;
+    
+    try {
+      await fileAPI.updateContent(currentFile.fileId, { content: contentToSave });
+      markClean();
+    } catch (error) {
+      console.error('Auto-save failed:', error);
+    }
+  }, [isDirty, markClean]);
+
+  useEffect(() => {
+    if (isDirty && debouncedCode !== code) {
+      saveContent(debouncedCode);
+    }
+  }, [debouncedCode, code, isDirty, saveContent]);
+
   useEffect(() => {
     const loadProject = async () => {
+      console.log('Loading project from URL:', projectId);
+      if (!projectId && collabSessionId) return;
       try {
         const response = await projectAPI.getById(projectId);
+        console.log('Project API response:', response.data);
         setCurrentProject(response.data);
+        console.log('Set currentProject to:', response.data);
       } catch (error) {
         console.error('Failed to load project:', error);
         toast.error('Failed to load project: ' + (error.response?.data?.message || error.message));
@@ -94,7 +147,63 @@ export default function EditorPage() {
     loadProject();
   }, [projectId, setCurrentProject]);
 
+  // Auto-connect to collaboration session
+  useEffect(() => {
+    if (collabSessionId) {
+      console.log('Auto-connecting to collaboration session:', collabSessionId);
+      
+      // Fetch existing session code first
+      collabAPI.getSession(collabSessionId)
+        .then(response => {
+          if (response.data?.code) {
+            console.log('Loading existing session code');
+            setCode(response.data.code);
+          }
+        })
+        .catch(err => console.error('Failed to load session:', err));
+
+      collabWebSocket.connect(
+        collabSessionId,
+        () => {
+          toast.success('Connected to collaboration session!');
+        },
+        (newCode, userId) => {
+          console.log('Code update received:', newCode, 'from user:', userId);
+          // CRITICAL: Skip if this is our own update (prevent infinite loop)
+          if (userId && currentUserId && String(userId) === String(currentUserId)) {
+            console.log('Skipping own update');
+            return;
+          }
+          // Mark as remote update to prevent sending back
+          setIsRemoteUpdate(true);
+          setCode(newCode || '');
+          // Reset after a short delay
+          setTimeout(() => setIsRemoteUpdate(false), 100);
+        },
+        (cursorData) => {
+          console.log('Cursor update:', cursorData);
+        },
+        (message) => {
+          console.log('Participant update:', message);
+          if (message.type === 'SESSION_ENDED') {
+            toast.error('Session has ended');
+            collabWebSocket.disconnect();
+            navigate('/dashboard');
+          }
+        }
+      );
+    }
+    return () => {
+      if (collabSessionId) {
+        collabWebSocket.disconnect();
+      }
+    };
+  }, [collabSessionId]);
+
   const handleFileSelect = async (file) => {
+    console.log('Editor handleFileSelect called with:', file);
+    if (file.isFolder) return;
+    
     const currentFile = useProjectStore.getState().currentFile;
     if (currentFile && isDirty) {
       try {
@@ -106,6 +215,7 @@ export default function EditorPage() {
     
     try {
       const response = await fileAPI.getContent(file.fileId);
+      console.log('Got content:', response.data.content?.substring(0, 50));
       setCode(response.data.content || '');
       setCurrentFile(file);
       const fileLanguage = getLanguageFromFileName(file.name);
@@ -113,11 +223,17 @@ export default function EditorPage() {
       markClean();
     } catch (error) {
       console.error('Failed to load file content:', error);
+      toast.error('Failed to load file: ' + (error.response?.data?.error || error.message));
     }
   };
 
   const handleCodeChange = (value) => {
     setCode(value || '');
+    // Send code changes to collaboration session ONLY if local change (not from WebSocket)
+    if (collabSessionId && collabWebSocket.isConnected() && !isRemoteUpdate) {
+      const user = useAuthStore.getState().user;
+      collabWebSocket.sendCodeChange(value || '', user?.id);
+    }
   };
 
   const handleRunCode = async () => {
@@ -141,13 +257,72 @@ export default function EditorPage() {
       const job = response.data;
       setCurrentJob(job);
       
-      const outputText = job.output || job.error || '(No output)';
-      setOutput(`Job ID: ${job.jobId}\nStatus: ${job.status}\nLanguage: ${job.language}\n\nOutput:\n${outputText}`);
-      setRunning(false);
+      const pollForResult = async () => {
+        let attempts = 0;
+        const maxAttempts = 20;
+        
+        while (attempts < maxAttempts) {
+          const statusResponse = await executionAPI.getJob(job.jobId);
+          const updatedJob = statusResponse.data;
+          
+          if (updatedJob.status === 'COMPLETED' || updatedJob.status === 'FAILED') {
+            const outputText = updatedJob.output || updatedJob.stdout || updatedJob.error || '(No output)';
+            setOutput(`Job ID: ${updatedJob.jobId}\nStatus: ${updatedJob.status}\nLanguage: ${updatedJob.language}\n\nOutput:\n${outputText}`);
+            setRunning(false);
+            return;
+          }
+          
+          setOutput(`Running...\nJob ID: ${updatedJob.jobId}\nStatus: ${updatedJob.status}`);
+          await new Promise(resolve => setTimeout(resolve, 500));
+          attempts++;
+        }
+        
+        setOutput(`Job ID: ${job.jobId}\nStatus: TIMEOUT\n\nOutput:\n(Time limit exceeded)`);
+        setRunning(false);
+      };
+      
+      pollForResult();
     } catch (error) {
       setOutput(`Error: ${error.message}`);
       setRunning(false);
     }
+  };
+
+  const handleSaveSnapshot = async () => {
+    const file = useProjectStore.getState().currentFile;
+    const user = useAuthStore.getState().user;
+    if (!file || !user) {
+      toast.error('Please select a file and ensure you are logged in');
+      return;
+    }
+
+    try {
+      await versionAPI.createSnapshot({
+        projectId: file.projectId,
+        fileId: file.fileId,
+        authorId: user.id,
+        message: `Saved version from editor`,
+        content: code,
+        branch: 'main',
+      });
+      toast.success('Version saved successfully');
+      // Refresh version history if open
+      if (showVersionHistory) {
+        useVersionStore.getState().fetchFileHistory(file.fileId);
+      }
+    } catch (error) {
+      toast.error('Failed to save version: ' + (error.response?.data?.message || error.message));
+    }
+  };
+
+  const handleShowDiff = (snapshot1Id, snapshot2Id) => {
+    setDiffSnapshots([snapshot1Id, snapshot2Id]);
+    setShowDiffViewer(true);
+  };
+
+  const handleCloseDiff = () => {
+    setShowDiffViewer(false);
+    setDiffSnapshots([null, null]);
   };
 
   const getLanguage = (lang) => {
@@ -212,57 +387,65 @@ export default function EditorPage() {
           </h1>
         </div>
         
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setShowFiles(!showFiles)}
-            className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
-              showFiles ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            📁 Files
-          </button>
-          <button
-            onClick={() => setShowOutput(!showOutput)}
-            className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
-              showOutput ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            ▶️ Output
-          </button>
-          <button
-            onClick={() => setShowComments(!showComments)}
-            className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
-              showComments ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            💬 Comments
-          </button>
-          <button
-            onClick={() => setShowChat(!showChat)}
-            className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
-              showChat ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            💭 Chat
-          </button>
-          <button
-            onClick={() => setShowCollab(!showCollab)}
-            className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
-              showCollab ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            👥 Collab
-          </button>
-          
-          <motion.button
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.95 }}
-            onClick={handleRunCode}
-            className="ml-4 px-4 py-1.5 bg-accent-cyan text-surface-dark rounded-lg text-sm font-semibold"
-          >
-            ▶ Run
-          </motion.button>
-        </div>
+         <div className="flex items-center gap-2">
+           <button
+             onClick={() => setShowFiles(!showFiles)}
+             className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
+               showFiles ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
+             }`}
+           >
+             📁 Files
+           </button>
+           <button
+             onClick={() => setShowOutput(!showOutput)}
+             className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
+               showOutput ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
+             }`}
+           >
+             ▶️ Output
+           </button>
+           <button
+             onClick={() => setShowComments(!showComments)}
+             className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
+               showComments ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
+             }`}
+           >
+             💬 Comments
+           </button>
+           <button
+             onClick={() => setShowChat(!showChat)}
+             className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
+               showChat ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
+             }`}
+           >
+             💭 Chat
+           </button>
+           <button
+             onClick={() => setShowCollab(!showCollab)}
+             className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
+               showCollab ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
+             }`}
+           >
+             👥 Collab
+           </button>
+           <button
+             onClick={() => setShowVersionHistory(!showVersionHistory)}
+             className={`px-3 py-1.5 rounded-lg text-sm transition-colors ${
+               showVersionHistory ? 'bg-accent-cyan/20 text-accent-cyan' : 'text-zinc-400 hover:text-white'
+             }`}
+           >
+             📜 Versions
+           </button>
+           
+           <motion.button
+             whileHover={{ scale: 1.05 }}
+             whileTap={{ scale: 0.95 }}
+             onClick={handleRunCode}
+             className="ml-4 px-4 py-1.5 bg-accent-cyan text-surface-dark rounded-lg text-sm font-semibold"
+           >
+             ▶ Run
+           </motion.button>
+         </div>
       </motion.header>
 
       {/* Main Content - Resizable Panels */}
@@ -363,19 +546,51 @@ export default function EditorPage() {
           )}
         </AnimatePresence>
 
-        {/* Collaboration Panel - Fixed width */}
-        <AnimatePresence>
-          {showCollab && (
-            <motion.div
-              initial={{ width: 0, opacity: 0 }}
-              animate={{ width: 280, opacity: 1 }}
-              exit={{ width: 0, opacity: 0 }}
-              className="bg-surface-darker border-l border-surface-border overflow-hidden"
-            >
-              <CollaborationPanel />
-            </motion.div>
-          )}
-        </AnimatePresence>
+         {/* Collaboration Panel - Fixed width */}
+         <AnimatePresence>
+           {showCollab && (
+             <motion.div
+               initial={{ width: 0, opacity: 0 }}
+               animate={{ width: 280, opacity: 1 }}
+               exit={{ width: 0, opacity: 0 }}
+               className="bg-surface-darker border-l border-surface-border overflow-hidden"
+             >
+               <CollaborationPanel />
+             </motion.div>
+           )}
+         </AnimatePresence>
+
+         {/* Version History Panel - Resizable */}
+         <AnimatePresence>
+           {showVersionHistory && (
+             <ResizablePanel 
+               defaultWidth={versionPanelWidth} 
+               minWidth={250} 
+               maxWidth={450}
+               onResize={setVersionPanelWidth}
+             >
+               <VersionHistory onShowDiff={handleShowDiff} />
+             </ResizablePanel>
+           )}
+         </AnimatePresence>
+
+         {/* Diff Viewer Panel - Fixed width or modal? */}
+         <AnimatePresence>
+           {showDiffViewer && (
+             <motion.div
+               initial={{ width: 0, opacity: 0 }}
+               animate={{ width: 600, opacity: 1 }}
+               exit={{ width: 0, opacity: 0 }}
+               className="bg-surface-darker border-l border-surface-border overflow-hidden"
+             >
+               <DiffViewer 
+                 snapshot1Id={diffSnapshots[0]} 
+                 snapshot2Id={diffSnapshots[1]} 
+                 onClose={handleCloseDiff}
+               />
+             </motion.div>
+           )}
+         </AnimatePresence>
       </div>
     </div>
   );

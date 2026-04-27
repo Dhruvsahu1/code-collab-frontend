@@ -1,383 +1,546 @@
-import { useEffect, useState, useRef } from 'react';
-import { motion } from 'framer-motion';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
 import toast from 'react-hot-toast';
-import { fileAPI } from '../services/api';
+import FileNode from './FileNode';
+import { fileService } from '../services/fileService';
 import { useProjectStore } from '../store';
 
-export default function FileExplorer({ onFileSelect }) {
+const FileExplorer = ({ onFileSelect }) => {
   const { currentProject, currentFile, setCurrentFile } = useProjectStore();
-  const [files, setFiles] = useState([]);
-  const [expandedFolders, setExpandedFolders] = useState(new Set());
+  const [fileTree, setFileTree] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
-  const [showNewFileModal, setShowNewFileModal] = useState(false);
-  const [showNewFolderModal, setShowNewFolderModal] = useState(false);
-  const [selectedPath, setSelectedPath] = useState('/');
-  const [contextMenu, setContextMenu] = useState(null);
-  const contextMenuRef = useRef(null);
+  const [error, setError] = useState(null);
+  const [expandedFolders, setExpandedFolders] = useState(new Set());
+  const [showNewItemModal, setShowNewItemModal] = useState(false);
+  const [newItemType, setNewItemType] = useState('file');
+  const [newItemName, setNewItemName] = useState('');
+  const [parentNode, setParentNode] = useState(null);
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [renamingNode, setRenamingNode] = useState(null);
+  const [renameName, setRenameName] = useState('');
+  const [childrenCache, setChildrenCache] = useState({});
+  const modalInputRef = useRef(null);
 
+  console.log('FileExplorer mounted, projectId:', currentProject?.projectId, 'currentProject:', currentProject);
+
+  // Load file tree on project change
   useEffect(() => {
+    console.log('useEffect triggered, currentProject:', currentProject);
     if (currentProject?.projectId) {
-      loadFiles();
+      console.log('Loading file tree for project:', currentProject.projectId);
+      loadFileTree();
+    } else {
+      console.log('No projectId, skipping load. currentProject is:', currentProject);
     }
-  }, [currentProject?.projectId]);
+  }, [currentProject?.projectId, currentProject?.name]);
 
+  // Focus input when modal opens
   useEffect(() => {
-    const handleClickOutside = (e) => {
-      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target)) {
-        setContextMenu(null);
-      }
-    };
-    document.addEventListener('click', handleClickOutside);
-    return () => document.removeEventListener('click', handleClickOutside);
-  }, []);
+    if (showNewItemModal && modalInputRef.current) {
+      setTimeout(() => modalInputRef.current?.focus(), 100);
+    }
+  }, [showNewItemModal]);
 
-  const loadFiles = async () => {
+  const getParentPath = (path) => {
+    if (!path || path === '/' || path === '') return '/';
+    if (path.endsWith('/')) {
+      path = path.slice(0, -1);
+    }
+    const lastSlash = path.lastIndexOf('/');
+    if (lastSlash <= 0) return '/';
+    return path.substring(0, lastSlash + 1);
+  };
+
+  // Build hierarchy from flat list
+  const buildHierarchy = (items) => {
+    const nodeMap = new Map();
+    const rootNodes = [];
+    
+    // Create nodes
+    items.forEach(item => {
+      nodeMap.set(item.path, { ...item, children: [] });
+    });
+    
+    // Build tree
+    items.forEach(item => {
+      const node = nodeMap.get(item.path);
+      const parentPath = getParentPath(item.path);
+      
+      if (parentPath === '/' || parentPath === '' || !nodeMap.has(parentPath)) {
+        rootNodes.push(node);
+      } else {
+        const parent = nodeMap.get(parentPath);
+        if (parent && parent.isFolder) {
+          parent.children.push(node);
+        } else {
+          rootNodes.push(node);
+        }
+      }
+    });
+    
+    return rootNodes;
+  };
+
+  // Load file tree from backend
+  const loadFileTree = async () => {
     if (!currentProject?.projectId) return;
+    
     setIsLoading(true);
+    setError(null);
+    
     try {
-      const response = await fileAPI.getTree(currentProject.projectId);
-      setFiles(response.data || []);
-    } catch (error) {
-      console.error('Failed to load files:', error);
+      console.log('Fetching file tree from API...');
+      const tree = await fileService.getFileTree(currentProject.projectId);
+      console.log('File tree response:', tree);
+      
+      // Build hierarchy
+      const builtTree = buildHierarchy(tree || []);
+      setFileTree(builtTree);
+      
+      // Auto-expand first level folders
+      if (tree && tree.length > 0) {
+        const firstLevelFolders = tree
+          .filter(node => node.isFolder)
+          .map(node => node.path);
+        setExpandedFolders(new Set(firstLevelFolders));
+        
+        // Pre-load children for expanded folders
+        firstLevelFolders.forEach(async (path) => {
+          try {
+            const children = await fileService.getChildren(currentProject.projectId, path);
+            setChildrenCache(prev => ({ ...prev, [path]: children }));
+          } catch (e) {
+            console.error('Failed to pre-load children for:', path, e);
+          }
+        });
+      }
+    } catch (err) {
+      console.error('Failed to load file tree:', err);
+      setError(err.message);
+      toast.error('Failed to load files: ' + err.message);
     } finally {
       setIsLoading(false);
     }
   };
 
-  const toggleFolder = (id) => {
-    setExpandedFolders((prev) => {
+  // Toggle folder expansion - loads children from API
+  const toggleFolder = useCallback(async (path) => {
+    console.log('toggleFolder called with path:', path);
+    
+    setExpandedFolders(prev => {
       const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
+      if (next.has(path)) {
+        next.delete(path);
+        console.log('Collapsing folder:', path);
       } else {
-        next.add(id);
+        next.add(path);
+        console.log('Expanding folder:', path);
+        
+        // Load children if not cached
+        if (!childrenCache[path]) {
+          console.log('Loading children for:', path);
+          fileService.getChildren(currentProject?.projectId, path)
+            .then(children => {
+              console.log('Got children for', path, ':', children);
+              setChildrenCache(prev => ({ ...prev, [path]: children }));
+            })
+            .catch(err => console.error('Failed to load children:', err));
+        }
       }
       return next;
     });
-  };
+  }, [childrenCache, currentProject?.projectId]);
 
-  const handleFileClick = (file) => {
-    if (file.isFolder) {
-      toggleFolder(file.fileId);
-    } else {
-      setCurrentFile(file);
-      onFileSelect(file);
-    }
-  };
-
-  const handleContextMenu = (e, file) => {
-    e.preventDefault();
-    setContextMenu({
-      x: e.clientX,
-      y: e.clientY,
-      file: file
+  // Update children in tree nodes
+  const updateTreeWithChildren = useCallback((nodes, cache) => {
+    return nodes.map(node => {
+      if (node.isFolder && cache[node.path]) {
+        return { 
+          ...node, 
+          children: updateTreeWithChildren(cache[node.path], cache) 
+        };
+      }
+      if (node.children && node.children.length > 0) {
+        return { ...node, children: updateTreeWithChildren(node.children, cache) };
+      }
+      return node;
     });
+  }, []);
+
+  // Get final tree with cached children
+  const getFinalTree = useCallback(() => {
+    return updateTreeWithChildren(fileTree, childrenCache);
+  }, [fileTree, childrenCache, updateTreeWithChildren]);
+
+  // Handle file/folder selection
+  const handleSelect = useCallback(async (node) => {
+    console.log('handleSelect called with:', node.name);
+    
+    if (node.isFolder) {
+      toggleFolder(node.path);
+    } else {
+      // Fetch file content
+      try {
+        const contentData = await fileService.getFileContent(node.fileId);
+        console.log('File content loaded:', contentData.content?.substring(0, 50));
+        const fileWithContent = {
+          ...node,
+          content: contentData.content || ''
+        };
+        setCurrentFile(fileWithContent);
+        onFileSelect?.(fileWithContent);
+      } catch (err) {
+        console.error('Failed to load file content:', err);
+        setCurrentFile(node);
+        onFileSelect?.(node);
+      }
+    }
+  }, [toggleFolder, setCurrentFile, onFileSelect]);
+
+  // Open modal to create new file/folder
+  const handleCreateNew = (type, parent = null) => {
+    setNewItemType(type);
+    setNewItemName('');
+    setParentNode(parent);
+    setShowNewItemModal(true);
   };
 
-  const createNewFile = async (fileName, folderPath = '/') => {
-    try {
-      let finalPath = folderPath;
-      if (!finalPath.endsWith('/')) {
-        finalPath = finalPath + '/';
+  // Handle creating new item
+  const handleCreateItem = async () => {
+    if (!newItemName.trim()) {
+      toast.error('Name is required');
+      return;
+    }
+
+    const name = newItemName.trim();
+    const projectId = currentProject?.projectId;
+    
+    if (!projectId) {
+      toast.error('No project selected');
+      return;
+    }
+
+    // Determine parent path
+    let parentPath = '/';
+    if (parentNode) {
+      parentPath = parentNode.path;
+      if (!parentPath.endsWith('/')) {
+        parentPath = parentPath + '/';
       }
-      await fileAPI.create({
-        name: fileName,
-        projectId: currentProject.projectId,
-        path: finalPath,
-        content: '',
-      });
-      await loadFiles();
-      if (finalPath !== '/') {
-        setExpandedFolders((prev) => {
-          const next = new Set(prev);
-          next.add(finalPath);
+    }
+
+    try {
+      console.log('Creating item:', { name, projectId, parentPath, type: newItemType });
+      
+      if (newItemType === 'folder') {
+        await fileService.createFolder({
+          name: name,
+          projectId: projectId,
+          path: parentPath
+        });
+        toast.success('Folder created');
+      } else {
+        await fileService.createFile({
+          name: name,
+          projectId: projectId,
+          path: parentPath,
+          content: ''
+        });
+        toast.success('File created');
+      }
+
+      // Clear cache for parent and reload tree
+      if (parentPath !== '/') {
+        setChildrenCache(prev => {
+          const next = { ...prev };
+          delete next[parentPath];
           return next;
         });
       }
-      toast.success('File created successfully!');
-      setShowNewFileModal(false);
-    } catch (error) {
-      console.error('Create file error:', error);
-      toast.error('Failed to create file: ' + (error.response?.data?.message || error.message));
+
+      await loadFileTree();
+
+      // Auto-expand parent folder
+      if (parentPath !== '/') {
+        setExpandedFolders(prev => new Set([...prev, parentPath]));
+      }
+
+      setShowNewItemModal(false);
+      setNewItemName('');
+      setParentNode(null);
+    } catch (err) {
+      console.error('Failed to create:', err);
+      toast.error(err.response?.data?.error || err.response?.data?.message || 'Failed to create');
     }
   };
 
-  const createNewFolder = async (folderName, parentPath = '/') => {
+  // Handle rename
+  const handleRename = (node) => {
+    setRenamingNode(node);
+    setRenameName(node.name);
+    setIsRenaming(true);
+  };
+
+  // Submit rename
+  const handleRenameSubmit = async () => {
+    if (!renamingNode || !renameName.trim()) return;
+
+    const newName = renameName.trim();
+    if (newName === renamingNode.name) {
+      setIsRenaming(false);
+      setRenamingNode(null);
+      return;
+    }
+
     try {
-      let finalPath = parentPath;
-      if (!finalPath.endsWith('/')) {
-        finalPath = finalPath + '/';
-      }
-      await fileAPI.createFolder({
-        name: folderName,
-        projectId: currentProject.projectId,
-        path: finalPath,
-      });
-      await loadFiles();
-      if (finalPath !== '/') {
-        setExpandedFolders((prev) => {
-          const next = new Set(prev);
-          next.add(finalPath);
-          return next;
-        });
-      }
-      toast.success('Folder created successfully!');
-      setShowNewFolderModal(false);
-    } catch (error) {
-      console.error('Create folder error:', error);
-      toast.error('Failed to create folder: ' + (error.response?.data?.message || error.message));
+      await fileService.renameFile(renamingNode.fileId, newName);
+      toast.success('Renamed successfully');
+      await loadFileTree();
+    } catch (err) {
+      console.error('Failed to rename:', err);
+      toast.error(err.response?.data?.error || 'Failed to rename');
+    } finally {
+      setIsRenaming(false);
+      setRenamingNode(null);
     }
   };
 
-  const getFileIcon = (file) => {
-    if (file.isFolder) {
-      return expandedFolders.has(file.fileId) ? '▼ 📂' : '▶ 📁';
+  // Handle delete
+  const handleDelete = async (node) => {
+    const confirmMsg = node.isFolder 
+      ? `Delete folder "${node.name}" and all its contents?`
+      : `Delete file "${node.name}"?`;
+    
+    if (!confirm(confirmMsg)) return;
+
+    try {
+      await fileService.deleteFile(node.fileId);
+      toast.success(`${node.isFolder ? 'Folder' : 'File'} deleted`);
+      await loadFileTree();
+    } catch (err) {
+      console.error('Failed to delete:', err);
+      toast.error(err.response?.data?.error || 'Failed to delete');
     }
-    const ext = file.name?.split('.').pop();
-    const icons = {
-      js: '🟨', ts: '🔷', jsx: '⚛️', tsx: '⚛️',
-      py: '🐍', java: '☕', go: '🐹', rs: '🦀',
-      html: '🌐', css: '🎨', json: '📋', md: '📝',
-    };
-    return icons[ext] || '📄';
   };
 
-  const renderFileTree = (items, depth = 0) => {
-    return items?.map((item) => (
-      <motion.div
-        key={item.fileId}
-        initial={{ opacity: 0, x: -10 }}
-        animate={{ opacity: 1, x: 0 }}
-      >
-        <button
-          onClick={() => handleFileClick(item)}
-          onContextMenu={(e) => handleContextMenu(e, item)}
-          className={`w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-surface-hover transition-colors ${
-            currentFile?.fileId === item.fileId ? 'bg-surface-hover border-l-2 border-accent-cyan' : ''
-          }`}
-          style={{ paddingLeft: `${depth * 12 + 12}px` }}
-        >
-          <span className="text-base">{getFileIcon(item)}</span>
-          <span className="text-sm text-zinc-300 truncate">{item.name}</span>
-        </button>
-        {item.isFolder && expandedFolders.has(item.fileId) && item.children && (
-          <div>{renderFileTree(item.children, depth + 1)}</div>
-        )}
-      </motion.div>
-    ));
-  };
+  const finalTree = getFinalTree();
+  console.log('Rendering tree with', finalTree.length, 'root nodes');
+  console.log('Expanded folders:', Array.from(expandedFolders));
+  console.log('Children cache keys:', Object.keys(childrenCache));
 
   return (
-    <div className="h-full flex flex-col relative">
-      <div className="p-4 border-b border-surface-border">
-        <h3 className="text-sm font-semibold text-white">Files</h3>
-      </div>
-      
-      <div className="flex-1 overflow-y-auto py-2">
-        {isLoading ? (
-          <div className="p-4 space-y-2">
-            {[1, 2, 3, 4].map((i) => (
-              <div key={i} className="h-8 bg-surface-hover rounded animate-pulse" />
-            ))}
-          </div>
-        ) : files.length === 0 ? (
-          <div className="p-4 text-center text-zinc-500 text-sm">
-            <p>No files yet</p>
-            <button onClick={loadFiles} className="mt-2 text-accent-cyan hover:underline">
-              Refresh
-            </button>
-          </div>
-        ) : (
-          renderFileTree(files)
-        )}
+    <div className="h-full flex flex-col bg-surface-darker text-zinc-300">
+      {/* Header */}
+      <div className="px-3 py-2 text-xs font-semibold uppercase tracking-wide text-zinc-400 flex items-center justify-between">
+        <span>Explorer</span>
+        <div className="flex gap-1">
+          <button
+            onClick={() => handleCreateNew('file', null)}
+            className="p-1 hover:bg-surface-hover rounded"
+            title="New File"
+          >
+            <span className="text-sm">📄</span>
+          </button>
+          <button
+            onClick={() => handleCreateNew('folder', null)}
+            className="p-1 hover:bg-surface-hover rounded"
+            title="New Folder"
+          >
+            <span className="text-sm">📁</span>
+          </button>
+          <button
+            onClick={loadFileTree}
+            className="p-1 hover:bg-surface-hover rounded"
+            title="Refresh"
+          >
+            <span className="text-sm">🔄</span>
+          </button>
+        </div>
       </div>
 
-      {/* Context Menu */}
-      {contextMenu && (
-        <div
-          ref={contextMenuRef}
-          className="fixed z-50 bg-surface-card border border-surface-border rounded-lg shadow-lg py-1 min-w-[150px]"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-        >
-          {contextMenu.file?.isFolder ? (
-            <>
-              <button
-                onClick={() => {
-                  setSelectedPath(contextMenu.file.path);
-                  setShowNewFileModal(true);
-                  setContextMenu(null);
-                }}
-                className="w-full px-4 py-2 text-left text-sm text-zinc-300 hover:bg-surface-hover flex items-center gap-2"
-              >
-                📄 New File
-              </button>
-              <button
-                onClick={() => {
-                  setSelectedPath(contextMenu.file.path);
-                  setShowNewFolderModal(true);
-                  setContextMenu(null);
-                }}
-                className="w-full px-4 py-2 text-left text-sm text-zinc-300 hover:bg-surface-hover flex items-center gap-2"
-              >
-                📁 New Folder
-              </button>
-            </>
-          ) : (
-            <button
-              onClick={() => {
-                setContextMenu(null);
-              }}
-              className="w-full px-4 py-2 text-left text-sm text-zinc-300 hover:bg-surface-hover"
-            >
-              Open
-            </button>
-          )}
+      {/* Debug indicator */}
+      <div className="px-3 py-1 text-xs text-zinc-600 bg-black/20">
+        Tree: {finalTree.length} items | Cache: {Object.keys(childrenCache).length} folders
+      </div>
+
+      {/* Project Name */}
+      {currentProject ? (
+        <div className="px-3 py-1.5 text-sm font-medium text-white flex items-center gap-2 hover:bg-surface-hover cursor-pointer">
+          <span className={`text-[10px] transition-transform ${expandedFolders.size > 0 ? 'rotate-90' : ''}`}>▶</span>
+          <span>{currentProject.name}</span>
+        </div>
+      ) : (
+        <div className="px-3 py-1.5 text-sm text-red-400">
+          ⚠️ No project loaded
         </div>
       )}
 
-      {/* Action Buttons */}
-      <div className="p-3 border-t border-surface-border space-y-2">
-        <button
-          onClick={() => {
-            setSelectedPath('/');
-            setShowNewFileModal(true);
-          }}
-          className="w-full px-3 py-2 text-sm text-zinc-400 hover:text-white hover:bg-surface-hover rounded-lg transition-colors flex items-center gap-2"
-        >
-          <span>📄</span> New File
-        </button>
-        <button
-          onClick={() => {
-            setSelectedPath('/');
-            setShowNewFolderModal(true);
-          }}
-          className="w-full px-3 py-2 text-sm text-zinc-400 hover:text-white hover:bg-surface-hover rounded-lg transition-colors flex items-center gap-2"
-        >
-          <span>📁</span> New Folder
-        </button>
+      {/* File Tree */}
+      <div className="flex-1 overflow-y-auto py-1">
+        {isLoading ? (
+          <div className="px-3 py-2 text-sm text-zinc-500 flex items-center gap-2">
+            <span className="animate-spin">⏳</span>
+            Loading...
+          </div>
+        ) : error ? (
+          <div className="px-3 py-2">
+            <p className="text-sm text-red-400">Error: {error}</p>
+            <button 
+              onClick={loadFileTree}
+              className="text-sm text-accent-cyan hover:underline mt-1"
+            >
+              Retry
+            </button>
+          </div>
+        ) : finalTree.length === 0 ? (
+          <div className="px-3 py-2 text-sm text-zinc-500">
+            <p>No files yet</p>
+            <button 
+              onClick={() => handleCreateNew('file', null)}
+              className="text-accent-cyan hover:underline mt-1 block"
+            >
+              + Create a file
+            </button>
+          </div>
+        ) : (
+          <div className="px-1">
+            {finalTree.map((node) => (
+              <FileNode
+                key={node.fileId}
+                node={node}
+                depth={0}
+                onSelect={handleSelect}
+                onCreateFile={(parent) => handleCreateNew('file', parent)}
+                onCreateFolder={(parent) => handleCreateNew('folder', parent)}
+                onDelete={handleDelete}
+                onRename={handleRename}
+                selectedFileId={currentFile?.fileId}
+                expandedFolders={expandedFolders}
+                onToggleFolder={toggleFolder}
+                projectId={currentProject?.projectId}
+                onLoadChildren={(path, children) => {
+                  setChildrenCache(prev => ({ ...prev, [path]: children }));
+                }}
+                treeData={finalTree}
+              />
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* New File Modal */}
-      {showNewFileModal && (
-        <ModalFile 
-          onClose={() => setShowNewFileModal(false)} 
-          onSubmit={createNewFile}
-          initialPath={selectedPath}
-        />
-      )}
+      {/* New Item Modal */}
+      <AnimatePresence>
+        {showNewItemModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
+            onClick={() => setShowNewItemModal(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              className="bg-surface-card border border-surface-border rounded-lg p-4 w-80 shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h3 className="text-sm font-semibold text-white mb-3">
+                New {newItemType === 'folder' ? 'Folder' : 'File'}
+              </h3>
+              
+              <input
+                ref={modalInputRef}
+                type="text"
+                value={newItemName}
+                onChange={(e) => setNewItemName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleCreateItem();
+                  if (e.key === 'Escape') setShowNewItemModal(false);
+                }}
+                placeholder={newItemType === 'folder' ? 'folder-name' : 'file-name.ext'}
+                className="w-full px-3 py-2 bg-surface-darker border border-surface-border rounded text-zinc-300 text-sm focus:border-accent-cyan outline-none"
+                autoFocus
+              />
 
-      {/* New Folder Modal */}
-      {showNewFolderModal && (
-        <ModalFolder 
-          onClose={() => setShowNewFolderModal(false)} 
-          onSubmit={createNewFolder}
-          initialPath={selectedPath}
-        />
-      )}
+              {parentNode && (
+                <p className="text-xs text-zinc-500 mt-2">
+                  Location: {parentNode.path}
+                </p>
+              )}
+
+              <div className="flex gap-2 mt-4">
+                <button
+                  onClick={() => setShowNewItemModal(false)}
+                  className="flex-1 px-3 py-1.5 text-sm text-zinc-300 bg-surface-hover hover:bg-surface-border rounded"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleCreateItem}
+                  className="flex-1 px-3 py-1.5 text-sm text-surface-dark bg-accent-cyan hover:opacity-90 rounded font-medium"
+                >
+                  Create
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Rename Modal */}
+      <AnimatePresence>
+        {isRenaming && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
+            onClick={() => setIsRenaming(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              className="bg-surface-card border border-surface-border rounded-lg p-4 w-80 shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h3 className="text-sm font-semibold text-white mb-3">
+                Rename {renamingNode?.isFolder ? 'Folder' : 'File'}
+              </h3>
+              
+              <input
+                type="text"
+                value={renameName}
+                onChange={(e) => setRenameName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleRenameSubmit();
+                  if (e.key === 'Escape') setIsRenaming(false);
+                }}
+                className="w-full px-3 py-2 bg-surface-darker border border-surface-border rounded text-zinc-300 text-sm focus:border-accent-cyan outline-none"
+                autoFocus
+              />
+
+              <div className="flex gap-2 mt-4">
+                <button
+                  onClick={() => setIsRenaming(false)}
+                  className="flex-1 px-3 py-1.5 text-sm text-zinc-300 bg-surface-hover hover:bg-surface-border rounded"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleRenameSubmit}
+                  className="flex-1 px-3 py-1.5 text-sm text-surface-dark bg-accent-cyan hover:opacity-90 rounded font-medium"
+                >
+                  Rename
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
-}
+};
 
-function ModalFile({ onClose, onSubmit, initialPath = '/' }) {
-  const [fileName, setFileName] = useState('');
-  const [path, setPath] = useState(initialPath);
-  
-  const handleSubmit = (e) => {
-    e.preventDefault();
-    if (fileName.trim()) {
-      onSubmit(fileName.trim(), path);
-    }
-  };
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60" onClick={onClose}>
-      <motion.div
-        initial={{ scale: 0.95, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        className="glass-card rounded-xl p-6 w-full max-w-md"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h3 className="text-lg font-semibold text-white mb-4">Create New File</h3>
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label className="block text-sm text-zinc-400 mb-1">File Name</label>
-            <input
-              type="text"
-              value={fileName}
-              onChange={(e) => setFileName(e.target.value)}
-              placeholder="main.js, index.html, app.py"
-              className="w-full px-4 py-2 bg-surface-darker border border-surface-border rounded-lg text-white focus:border-accent-cyan outline-none"
-              autoFocus
-            />
-          </div>
-          <div>
-            <label className="block text-sm text-zinc-400 mb-1">Path</label>
-            <input
-              type="text"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-              placeholder="/src"
-              className="w-full px-4 py-2 bg-surface-darker border border-surface-border rounded-lg text-white focus:border-accent-cyan outline-none"
-            />
-          </div>
-          <div className="flex gap-3 pt-2">
-            <button type="button" onClick={onClose} className="flex-1 py-2 border border-surface-border text-zinc-400 rounded-lg hover:bg-surface-hover">Cancel</button>
-            <button type="submit" className="flex-1 py-2 bg-accent-cyan text-surface-dark font-semibold rounded-lg hover:opacity-90">Create</button>
-          </div>
-        </form>
-      </motion.div>
-    </div>
-  );
-}
-
-function ModalFolder({ onClose, onSubmit, initialPath = '/' }) {
-  const [folderName, setFolderName] = useState('');
-  const [path, setPath] = useState(initialPath);
-  
-  const handleSubmit = (e) => {
-    e.preventDefault();
-    if (folderName.trim()) {
-      onSubmit(folderName.trim(), path);
-    }
-  };
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60" onClick={onClose}>
-      <motion.div
-        initial={{ scale: 0.95, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        className="glass-card rounded-xl p-6 w-full max-w-md"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h3 className="text-lg font-semibold text-white mb-4">Create New Folder</h3>
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label className="block text-sm text-zinc-400 mb-1">Folder Name</label>
-            <input
-              type="text"
-              value={folderName}
-              onChange={(e) => setFolderName(e.target.value)}
-              placeholder="src, utils, components"
-              className="w-full px-4 py-2 bg-surface-darker border border-surface-border rounded-lg text-white focus:border-accent-cyan outline-none"
-              autoFocus
-            />
-          </div>
-          <div>
-            <label className="block text-sm text-zinc-400 mb-1">Parent Path</label>
-            <input
-              type="text"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-              placeholder="/"
-              className="w-full px-4 py-2 bg-surface-darker border border-surface-border rounded-lg text-white focus:border-accent-cyan outline-none"
-            />
-          </div>
-          <div className="flex gap-3 pt-2">
-            <button type="button" onClick={onClose} className="flex-1 py-2 border border-surface-border text-zinc-400 rounded-lg hover:bg-surface-hover">Cancel</button>
-            <button type="submit" className="flex-1 py-2 bg-accent-cyan text-surface-dark font-semibold rounded-lg hover:opacity-90">Create</button>
-          </div>
-        </form>
-      </motion.div>
-    </div>
-  );
-}
+export default FileExplorer;

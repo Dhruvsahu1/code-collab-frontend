@@ -2,24 +2,6 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { authAPI, projectAPI } from '../services/api';
 
-const normalizeUser = (user) => {
-  if (!user) {
-    return null;
-  }
-
-  return {
-    ...user,
-    id: user.id ?? user.userId,
-    name: user.name ?? user.fullName ?? user.username,
-  };
-};
-
-const normalizeAuthResponse = (data) => ({
-  token: data?.token ?? data?.accessToken ?? null,
-  refreshToken: data?.refreshToken ?? null,
-  user: normalizeUser(data?.user),
-});
-
 export const useAuthStore = create(
   persist(
     (set, get) => ({
@@ -29,18 +11,18 @@ export const useAuthStore = create(
       isAuthenticated: false,
       isLoading: false,
 
-      login: async (identifier, password) => {
+      login: async (email, password) => {
         set({ isLoading: true });
         try {
-          const response = await authAPI.login({ usernameOrEmail: identifier, password });
-          const { token, refreshToken, user } = normalizeAuthResponse(response.data);
+          const response = await authAPI.login({ email, password });
+          const { token, refreshToken, user } = response.data;
           localStorage.setItem('token', token);
           localStorage.setItem('refreshToken', refreshToken);
           set({ user, token, refreshToken, isAuthenticated: true, isLoading: false });
           return { success: true };
         } catch (error) {
           set({ isLoading: false });
-          return { success: false, error: error.response?.data?.error || error.response?.data?.message || 'Login failed' };
+          return { success: false, error: error.response?.data?.message || 'Login failed' };
         }
       },
 
@@ -48,14 +30,14 @@ export const useAuthStore = create(
         set({ isLoading: true });
         try {
           const response = await authAPI.register(data);
-          const { token, refreshToken, user } = normalizeAuthResponse(response.data);
+          const { token, refreshToken, user } = response.data;
           localStorage.setItem('token', token);
           localStorage.setItem('refreshToken', refreshToken);
           set({ user, token, refreshToken, isAuthenticated: true, isLoading: false });
           return { success: true };
         } catch (error) {
           set({ isLoading: false });
-          return { success: false, error: error.response?.data?.error || error.response?.data?.message || 'Registration failed' };
+          return { success: false, error: error.response?.data?.message || 'Registration failed' };
         }
       },
 
@@ -68,7 +50,7 @@ export const useAuthStore = create(
       fetchProfile: async () => {
         try {
           const response = await authAPI.getProfile();
-          set({ user: normalizeUser(response.data) });
+          set({ user: response.data });
         } catch (error) {
           console.error('Failed to fetch profile:', error);
         }
@@ -156,4 +138,68 @@ export const useExecutionStore = create((set) => ({
     history: [job, ...state.history].slice(0, 50) 
   })),
   clearOutput: () => set({ output: '' }),
+}));
+
+import { versionAPI } from '../services/api';
+
+export const useVersionStore = create((set) => ({
+  snapshots: [],
+  currentDiff: null,
+  isLoading: false,
+  error: null,
+  
+  fetchFileHistory: async (fileId) => {
+    set({ isLoading: true, error: null });
+    try {
+      const response = await versionAPI.getFileHistory(fileId);
+      set({ snapshots: response.data, isLoading: false });
+    } catch (error) {
+      set({ isLoading: false, error: error.message });
+    }
+  },
+  
+  fetchProjectHistory: async (projectId) => {
+    set({ isLoading: true, error: null });
+    try {
+      const response = await versionAPI.getProjectHistory(projectId);
+      set({ snapshots: response.data, isLoading: false });
+    } catch (error) {
+      set({ isLoading: false, error: error.message });
+    }
+  },
+  
+  setSnapshots: (snapshots) => set({ snapshots }),
+  setCurrentDiff: (diff) => set({ currentDiff: diff }),
+  
+  createSnapshot: async (data) => {
+    try {
+      const response = await versionAPI.createSnapshot(data);
+      return response.data;
+    } catch (error) {
+      console.error('Error creating snapshot:', error);
+      throw error;
+    }
+  },
+  
+  restoreSnapshot: async (snapshotId, authorId, message) => {
+    try {
+      const response = await versionAPI.restoreSnapshot({ snapshotId, authorId, message });
+      return response.data;
+    } catch (error) {
+      console.error('Error restoring snapshot:', error);
+      throw error;
+    }
+  },
+  
+  tagSnapshot: async (snapshotId, tag) => {
+    try {
+      const response = await versionAPI.tagSnapshot(snapshotId, tag);
+      return response.data;
+    } catch (error) {
+      console.error('Error tagging snapshot:', error);
+      throw error;
+    }
+  },
+
+  clearSnapshots: () => set({ snapshots: [], currentDiff: null }),
 }));
